@@ -22,6 +22,137 @@ and has grown into a general platform for real-time world-model applications
 across gaming, autonomous vehicles, robotics, simulated or virtual
 environments, and more.
 
+> **This repository is a fork of [NVIDIA/flashdreams](https://github.com/NVIDIA/flashdreams).**
+> It adds **WorldCache**: host-side K/V management for long causal rollouts.
+> Everything below this note up to [Quickstart](#quickstart) describes the
+> fork; the rest is the upstream README.
+
+## WorldCache: K/V offload and a K/V bank on top of FlashDreams
+
+A causal video model attends to the self-attention K/V of every past frame it
+keeps. Upstream FlashDreams holds that K/V on the GPU for all layers, so the
+attended history is capped by GPU memory: on a 96 GB card, LingBot-World v2
+14B runs out of memory at a 40-frame window. WorldCache moves the K/V to
+pinned host memory and brings it back one layer at a time, so GPU K/V memory
+no longer grows with model depth and barely grows with history length.
+
+Two pieces, both in `flashdreams/flashdreams/core/attention/`:
+
+- **Layer-wise prefetch** (`LayerwiseKVOffload`, `kvcache.py`). Only two
+  layers of K/V are on the GPU at any time. While layer `i` computes, a side
+  CUDA stream copies layer `i + 1` from pinned host memory into the other
+  slot; when layer `i` finishes, only the chunk it just wrote is copied back.
+  The transfer overlaps with compute instead of waiting for it. The two slots
+  are shared by the CFG cond and uncond branches.
+- **K/V bank** (`KVBank`, `kvbank.py`). A pinned host store with a byte
+  budget that keeps every chunk (or latent frame) generated past the sink,
+  with per-entry metadata such as camera pose. It is the only host copy of
+  that K/V: the rolling window is an index lookup over the newest entries, so
+  rolling the window moves no memory. A pluggable `KVRetrievalPolicy` picks
+  entries that have left the window and puts them back into attention, which
+  then sees `[sink | retrieved | window]`. Shipped policies: recent, camera
+  pose, landmark.
+
+Models opt in through two config slots on `Wan21TransformerConfig`; there is
+no model-specific code in `core`:
+
+```python
+derive_config(
+    PIPELINE_LINGBOT_WORLD_V2_1P3B_CAUSAL_FAST_PERF,
+    diffusion_model=dict(
+        transformer=dict(
+            window_size_t=40,
+            sink_size_t=6,
+            kv_offload=True,  # stream K/V through two GPU slots
+            kv_bank=KVBankConfig(  # optional: retrieve 8 older frames by camera pose
+                budget_gb=8, retrieve_size_t=8, policy=CameraPoseRetrieval()
+            ),
+        ),
+    ),
+)
+```
+
+`kv_bank` without `kv_offload` keeps the caches on the GPU and copies in only
+the retrieved entries, once per chunk. Both options need
+`use_cuda_graph=False`.
+
+### Results
+
+All numbers are from one RTX PRO 6000 Blackwell (96 GB, PCIe Gen5, pinned
+host-to-device copy at 57.8 GB/s), LingBot-World camera-to-video, bf16,
+steady-state seconds per autoregressive chunk.
+
+**GPU memory.** "Resident" is upstream behavior: all K/V on the GPU.
+
+| Model, attended history | Resident | Layer-wise offload | Slowdown |
+| --- | --- | --- | --- |
+| v2 1.3B, 46 frames | 33.5 GiB, 2.05 s | 22.4 GiB, 2.08 s | 1.5% |
+| v2 1.3B, 166 frames | 64.6 GiB, 5.82 s | 24.5 GiB, 5.85 s | 0.5% |
+| v1 Fast 14B, 18 frames (3 sink + 9 retrieved + 6 window) | 66.8 GiB, 4.44 s | 47.5 GiB, 4.50 s | 1.4% |
+| v2 14B, 46 frames | out of memory (> 95 GiB) | 51.2 GiB, 9.58 s | n/a |
+
+From 18 to 166 attended frames on 1.3B, resident memory grows from 26.3 to
+64.6 GiB while offload grows from 21.9 to 24.5 GiB. The v2 14B run at 46
+frames uses less GPU memory than the same model's resident 18-frame default
+(69.3 GiB). The cost is host RAM: 93 GiB resident set size for that run.
+
+**Speed against a naive offload.** The same offload with each design choice
+turned off, as chunk time relative to the full design (K/V contents are
+identical in every row):
+
+| Variant | v2 1.3B, 46 frames | v1 Fast 14B, 18 frames | v2 14B, 46 frames |
+| --- | --- | --- | --- |
+| Full design | 2.08 s | 4.50 s | 9.59 s |
+| Blocking write-back | 1.05x | 1.05x | 1.03x |
+| No prefetch (fetch a layer only when it is needed) | 1.52x | 1.40x | 1.45x |
+| Naive: pageable host memory, blocking copies | 1.91x | 1.72x | 1.78x |
+
+So the full design is 1.7x to 1.9x faster than the naive offload and within
+1.5% of keeping everything on the GPU. It works because a layer's fetch takes
+0.5 to 0.7 of that layer's compute time, so the copy finishes before the
+layer is needed: compute waits on K/V for about 2% of a forward, against 40%
+without prefetch and 50% for the naive version.
+
+Compared with [WorldKV](https://github.com/cvlab-kaist/WorldKV), which stores
+to a CPU bank synchronously, the same 18-frame retrieval layout on v1 Fast 14B
+runs at 4.50 s versus 7.84 s per chunk (1.74x) with 47.5 versus 78.5 GiB of
+GPU memory. Part of that is not the bank: the two codebases' bank-free
+sliding-window baselines already differ by 1.3x (4.44 s versus 5.83 s).
+
+**Correctness.** Offload does not change the output. In eager mode the
+decoded latents of offloaded and resident runs are bit-identical for every
+chunk, with and without the bank (1.3B, 8 chunks).
+
+### Limits
+
+- With FP8 linears and attention, compute gets fast enough that the fetch no
+  longer hides behind it. On 1.3B the fetch overtakes compute at about 46
+  attended frames and offload is 4% to 14% slower than resident. On v1 Fast
+  14B the offloaded bank costs 4.06 s per chunk against 3.16 s resident.
+- Not compatible with CUDA graphs.
+- Covers `BlockKVCache` in the Wan recipe only (LingBot-World today).
+- The results above are about memory and speed. Whether retrieval improves
+  long-range consistency over a sink plus sliding window is still being
+  evaluated; see [`WORLDCACHE.md`](WORLDCACHE.md).
+
+### Try it
+
+```bash
+uv sync --package flashdreams-lingbot --inexact --extra dev
+uv run pytest -m ci_cpu flashdreams/tests/test_kvcache.py  # offload vs resident parity, bank
+bash experiments/kv_offload/compare.slurm                  # baseline / resident / offload / bank on one GPU
+```
+
+The comparison script needs its output and cache paths set first; see
+[`WORLDCACHE_EXPERIMENTS.md`](WORLDCACHE_EXPERIMENTS.md).
+
+`cam2v-lingbot-world-v2-1p3b-causal-fast-perf-fullkv-offload` is a ready-made
+app that keeps a full 20-chunk history on the host. Set
+`FLASHDREAMS_KV_OFFLOAD_TIMING=1` to log per-layer fetch, compute, and stall
+times. Design notes and the full experiment log are in
+[`WORLDCACHE.md`](WORLDCACHE.md); the file-by-file map is in
+[`WORLDCACHE_IMPL.md`](WORLDCACHE_IMPL.md).
+
 
 ## Quickstart
 
